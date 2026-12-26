@@ -1523,10 +1523,12 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        super::text_input::reset_for_handler_change(&self.input_handler);
         *self.input_handler.borrow_mut() = Some(input_handler);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+        super::text_input::reset_for_handler_change(&self.input_handler);
         self.input_handler.borrow_mut().take()
     }
 
