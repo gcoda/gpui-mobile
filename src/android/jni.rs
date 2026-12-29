@@ -811,12 +811,12 @@ pub fn run_event_loop(app: &AndroidApp) {
         // the clock fallback without a choreographer.
         // A drain_events poll after rendering or a lifecycle callback can
         // consume the only wake for a whole batch of foreground tasks.
-        let platform = platform();
-        let timeout = if platform.is_some_and(|p| p.has_main_thread_tasks()) {
+        let current_platform = platform();
+        let timeout = if current_platform.is_some_and(|p| p.has_main_thread_tasks()) {
             Duration::ZERO
         } else {
             super::frame_source::poll_timeout(
-                platform.and_then(|p| p.next_delayed_due()),
+                current_platform.and_then(|p| p.next_delayed_due()),
                 INIT_WINDOW_DONE.load(Ordering::Relaxed) && app_is_active,
             )
         };
