@@ -162,13 +162,13 @@ pub(super) fn drain(
     }
 }
 
-pub(super) fn finish_composition(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
+fn unmark_active_composition(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) -> bool {
     let was_composing = {
         let mut state = STATE.lock();
         std::mem::replace(&mut state.composing, false)
     };
     if !was_composing {
-        return;
+        return false;
     }
     let handler = slot.borrow_mut().take();
     if let Some(mut handler) = handler {
@@ -178,15 +178,29 @@ pub(super) fn finish_composition(slot: &Rc<RefCell<Option<PlatformInputHandler>>
             *current = Some(handler);
         }
     }
-    super::jni::reset_keyboard_composition();
+    true
 }
 
-/// Reset any active composition and advance the IME session when the focused
-/// GPUI input handler changes so queued events from the previous field cannot
-/// leak into the next field.
-pub(super) fn reset_for_handler_change(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
-    finish_composition(slot);
-    let _ = new_session();
+pub(super) fn finish_composition(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
+    if unmark_active_composition(slot) {
+        super::jni::reset_keyboard_composition();
+    }
+}
+
+pub(super) fn should_reset_for_focus_change<T: PartialEq>(
+    previous: Option<T>,
+    next: Option<T>,
+) -> bool {
+    previous.is_some() && previous != next
+}
+
+/// Reset any active composition and advance the IME session when focus moves
+/// to a different GPUI input field, propagating the new session ID to Java's
+/// `InputConnection` so stale events from the previous field are dropped
+/// without desyncing subsequent input.
+pub(super) fn reset_for_field_change(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
+    let _ = unmark_active_composition(slot);
+    super::jni::reset_keyboard_composition();
 }
 
 /// Keep the original TextInput callback contract for clients without a platform
@@ -206,8 +220,22 @@ fn forward_legacy_text(kind: i32, text: &str, before: usize, mut dispatch: impl 
 
 #[cfg(test)]
 mod tests {
-    use super::{forward_legacy_text, ImeEvent, SessionState};
+    use super::{forward_legacy_text, should_reset_for_focus_change, ImeEvent, SessionState};
     use mobile_ime_core::ime_delete_surrounding_range;
+
+    #[test]
+    fn focus_change_reset_only_triggers_when_leaving_an_identified_field() {
+        // Initial focus or re-focus after FocusLost.
+        assert!(!should_reset_for_focus_change(None, Some(1)));
+        // Same field repainted or temporarily taken and re-set.
+        assert!(!should_reset_for_focus_change(Some(1), Some(1)));
+        // Direct focus switch to a different field.
+        assert!(should_reset_for_focus_change(Some(1), Some(2)));
+        // Switch from a focus-identified field to an unidentified handler.
+        assert!(should_reset_for_focus_change(Some(1), None));
+        // Repeated repaint of an unidentified handler.
+        assert!(!should_reset_for_focus_change::<u64>(None, None));
+    }
 
     #[test]
     fn legacy_inputs_receive_commits_and_backspace_sentinels() {

@@ -46,7 +46,7 @@ use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, HasDisplayHandle, HasWindowHandle,
     RawDisplayHandle, RawWindowHandle,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -1367,6 +1367,7 @@ pub struct AndroidPlatformWindow {
     window: Arc<AndroidWindow>,
     display: Option<Rc<dyn PlatformDisplay>>,
     input_handler: Rc<RefCell<Option<PlatformInputHandler>>>,
+    active_input_focus: Cell<Option<gpui::FocusId>>,
     ime_input_callback:
         Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
     title: String,
@@ -1382,6 +1383,7 @@ impl AndroidPlatformWindow {
             window,
             display,
             input_handler: Rc::new(RefCell::new(None)),
+            active_input_focus: Cell::new(None),
             ime_input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
             title: String::new(),
             a11y: RefCell::new(None),
@@ -1523,12 +1525,15 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        super::text_input::reset_for_handler_change(&self.input_handler);
+        let next_focus = input_handler.focus_id();
+        let prev_focus = self.active_input_focus.replace(next_focus);
+        if super::text_input::should_reset_for_focus_change(prev_focus, next_focus) {
+            super::text_input::reset_for_field_change(&self.input_handler);
+        }
         *self.input_handler.borrow_mut() = Some(input_handler);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        super::text_input::reset_for_handler_change(&self.input_handler);
         self.input_handler.borrow_mut().take()
     }
 
@@ -1554,7 +1559,10 @@ impl PlatformWindow for AndroidPlatformWindow {
             gpui::TextInputStateChange::FocusGained => {
                 super::jni::show_keyboard_android(crate::KeyboardType::Default);
             }
-            gpui::TextInputStateChange::FocusLost => super::jni::hide_keyboard_android(),
+            gpui::TextInputStateChange::FocusLost => {
+                self.active_input_focus.set(None);
+                super::jni::hide_keyboard_android();
+            }
             _ => {}
         }
     }
