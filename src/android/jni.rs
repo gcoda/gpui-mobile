@@ -87,10 +87,21 @@ pub static NATIVE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// processes them AFTER `poll_events` returns.
 static PAUSE_PENDING: AtomicBool = AtomicBool::new(false);
 static RESUME_PENDING: AtomicBool = AtomicBool::new(false);
+static STOP_PENDING: AtomicBool = AtomicBool::new(false);
+static FOCUS_CHANGED_PENDING: AtomicBool = AtomicBool::new(false);
 static TERM_WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
 static INIT_WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
 static WINDOW_RESIZED_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_CHANGED_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the Activity's window holds window focus, as last reported by
+/// `GainedFocus` / `LostFocus`.
+///
+/// Focus and visibility are separate: the notification shade, a dialog, a
+/// permission prompt or the other half of a split screen take focus from a
+/// window that stays on screen. GPUI hears about focus as the window's active
+/// status; only `Stop` and the loss of the surface stop frames.
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
 
 /// GPUI consumed the key-down of the Back press in flight, so its key-up is
 /// GPUI's too.
@@ -753,6 +764,9 @@ pub fn run_event_loop(app: &AndroidApp) {
     for flag in [
         &PAUSE_PENDING,
         &RESUME_PENDING,
+        &STOP_PENDING,
+        &FOCUS_CHANGED_PENDING,
+        &WINDOW_FOCUSED,
         &TERM_WINDOW_PENDING,
         &INIT_WINDOW_PENDING,
         &WINDOW_RESIZED_PENDING,
@@ -767,6 +781,7 @@ pub fn run_event_loop(app: &AndroidApp) {
     super::frame_source::install();
     let mut iteration: u64 = 0;
     let mut last_heartbeat = std::time::Instant::now();
+    // Whether the window is on screen, and so drawn. Not whether it has focus.
     let mut app_is_active = false;
 
     loop {
@@ -896,6 +911,8 @@ pub fn run_event_loop(app: &AndroidApp) {
                             }
                         }
 
+                        existing.set_active(WINDOW_FOCUSED.load(Ordering::Relaxed));
+
                         // Trigger GPUI resize so layout adapts to new dimensions.
                         existing.handle_resize();
 
@@ -911,6 +928,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                                     scale_factor
                                 );
 
+                                win.set_active(WINDOW_FOCUSED.load(Ordering::Relaxed));
                                 refresh_safe_area(app, &win);
                             }
                             Err(e) => {
@@ -943,32 +961,37 @@ pub fn run_event_loop(app: &AndroidApp) {
             }
             if let Some(platform) = platform() {
                 platform.notify_keyboard_layout_change();
-                let is_dark = query_night_mode_via_jni();
                 if let Some(win) = platform.primary_window() {
-                    let appearance = if is_dark {
+                    let is_dark = query_night_mode_via_jni();
+                    win.set_appearance(if is_dark {
                         crate::android::window::WindowAppearance::Dark
                     } else {
                         crate::android::window::WindowAppearance::Light
-                    };
-                    win.set_appearance(appearance);
+                    });
                 }
             }
         }
 
-        // 5. Pause / background
+        // 5. Pause — the Activity may stay on screen (under a dialog or a
+        //    permission prompt): frames go on until `Stop`.
         if PAUSE_PENDING.swap(false, Ordering::Relaxed) {
             log::info!("deferred: Pause (iter={})", iteration);
+            pause_platform_views();
+        }
+
+        // 6. Stop — no longer on screen
+        if STOP_PENDING.swap(false, Ordering::Relaxed) {
+            log::info!("deferred: Stop (iter={})", iteration);
             if let Some(platform) = platform() {
                 platform.did_enter_background();
                 if let Some(win) = platform.primary_window() {
                     win.set_active(false);
+                    win.set_visible(false);
                 }
             }
-            // Pause platform views
-            pause_platform_views();
         }
 
-        // 6. Resume / foreground
+        // 7. Resume / foreground
         if RESUME_PENDING.swap(false, Ordering::Relaxed) {
             log::info!("deferred: Resume (iter={})", iteration);
             if let Some((active_hz, _)) = query_display_refresh_rates() {
@@ -977,8 +1000,12 @@ pub fn run_event_loop(app: &AndroidApp) {
             if let Some(platform) = platform() {
                 platform.did_become_active();
                 if let Some(win) = platform.primary_window() {
-                    win.set_active(true);
-                    // The root insets may only be known once the window has focus.
+                    // Without a surface there is nothing to draw on yet:
+                    // `init_window` opens the gate when one arrives.
+                    if win.has_native_window() {
+                        win.set_visible(true);
+                    }
+                    win.set_active(WINDOW_FOCUSED.load(Ordering::Relaxed));
                     refresh_safe_area(app, &win);
                 }
             }
@@ -987,10 +1014,28 @@ pub fn run_event_loop(app: &AndroidApp) {
             rearm_deferred_system_chrome();
         }
 
+        // 8. Window focus gained or lost
+        if FOCUS_CHANGED_PENDING.swap(false, Ordering::Relaxed) {
+            let focused = WINDOW_FOCUSED.load(Ordering::Relaxed);
+            log::info!("deferred: focus={} (iter={})", focused, iteration);
+            if let Some(platform) = platform() {
+                if let Some(win) = platform.primary_window() {
+                    win.set_active(focused && win.is_visible());
+                    if focused {
+                        // The root insets may only be known once the window has focus.
+                        refresh_safe_area(app, &win);
+                    }
+                }
+            }
+            if focused {
+                rearm_deferred_system_chrome();
+            }
+        }
+
         // Track active/focused state.
         if let Some(platform) = platform() {
             if let Some(win) = platform.primary_window() {
-                let is_active = win.is_active();
+                let is_active = win.is_visible();
                 if is_active != app_is_active {
                     log::info!(
                         "run_event_loop: active {} -> {} (iter={})",
@@ -1374,12 +1419,14 @@ fn handle_main_event(_app: &AndroidApp, event: MainEvent<'_>) {
 
         MainEvent::GainedFocus => {
             log::info!("MainEvent::GainedFocus");
-            RESUME_PENDING.store(true, Ordering::Relaxed);
+            WINDOW_FOCUSED.store(true, Ordering::Relaxed);
+            FOCUS_CHANGED_PENDING.store(true, Ordering::Relaxed);
         }
 
         MainEvent::LostFocus => {
             log::info!("MainEvent::LostFocus");
-            PAUSE_PENDING.store(true, Ordering::Relaxed);
+            WINDOW_FOCUSED.store(false, Ordering::Relaxed);
+            FOCUS_CHANGED_PENDING.store(true, Ordering::Relaxed);
         }
 
         MainEvent::Resume { .. } => {
@@ -1389,7 +1436,6 @@ fn handle_main_event(_app: &AndroidApp, event: MainEvent<'_>) {
 
         MainEvent::Pause => {
             log::info!("MainEvent::Pause");
-            // set_active uses AtomicBool so it never blocks.
             PAUSE_PENDING.store(true, Ordering::Relaxed);
         }
 
@@ -1404,6 +1450,7 @@ fn handle_main_event(_app: &AndroidApp, event: MainEvent<'_>) {
 
         MainEvent::Stop => {
             log::info!("MainEvent::Stop");
+            STOP_PENDING.store(true, Ordering::Relaxed);
         }
 
         MainEvent::SaveState { .. } => {

@@ -230,6 +230,7 @@ fn render_thread(launch: Launch) {
                 Command::Resumed => {
                     platform.did_become_active();
                     if let Some(win) = platform.primary_window() {
+                        win.set_visible(true);
                         win.set_active(true);
                     }
                 }
@@ -237,6 +238,7 @@ fn render_thread(launch: Launch) {
                     platform.did_enter_background();
                     if let Some(win) = platform.primary_window() {
                         win.set_active(false);
+                        win.set_visible(false);
                     }
                 }
                 Command::Touch(point) => match platform.primary_window() {
@@ -259,7 +261,7 @@ fn render_thread(launch: Launch) {
             super::frame_source::schedule_frame();
         }
         let window = platform.primary_window();
-        let can_draw = window.as_ref().is_some_and(|win| win.is_active());
+        let can_draw = window.as_ref().is_some_and(|win| win.is_visible());
         if can_draw && super::frame_source::take_frame() {
             if let Some(win) = &window {
                 win.request_frame();

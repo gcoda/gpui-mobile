@@ -379,12 +379,15 @@ pub struct AndroidWindow {
     state: Arc<Mutex<WindowState>>,
     /// A stable numeric ID derived from the initial native-window pointer.
     id: u64,
-    /// Whether the window is currently active (foregrounded).
+    /// Whether the window is active: on screen and holding window focus.
     ///
     /// This is an `AtomicBool` separate from `WindowState` so that
     /// lifecycle handlers can set it without acquiring the state lock
     /// (which may be held by a background render thread).
     active: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the window is on screen: the render gate. Stays set while the
+    /// window is visible without focus.
+    visible: Arc<std::sync::atomic::AtomicBool>,
     /// Set when the window gets a *new* surface, cleared by the next frame.
     ///
     /// A replaced swapchain starts out empty, but GPUI only repaints what it
@@ -472,6 +475,7 @@ impl AndroidWindow {
             state,
             id,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             force_render_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }))
     }
@@ -508,6 +512,7 @@ impl AndroidWindow {
             state,
             id: ((width as u64) << 32) | (height as u64),
             active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             force_render_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
@@ -614,10 +619,10 @@ impl AndroidWindow {
         self.force_render_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
         drop(state);
-        // Go through `set_active` so that GPUI hears about it. Storing `active`
-        // here would make the `Resume` that follows a new surface a no-op, and
-        // GPUI drops focus events for a window it believes is inactive.
-        self.set_active(true);
+        // A surface means the window is on screen. Whether it is also active is
+        // the caller's to say (`set_active`): that follows window focus, and
+        // `term_window` cleared it, so the caller's answer reaches GPUI.
+        self.set_visible(true);
         // That repaint is not something GPUI knows it wants: ask the loop for
         // the frame ourselves.
         super::frame_source::resume();
@@ -681,6 +686,8 @@ impl AndroidWindow {
 
         state.is_active = false;
         self.active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.visible
             .store(false, std::sync::atomic::Ordering::Relaxed);
 
         // NOTE: We intentionally do NOT fire the close callback here.
@@ -938,9 +945,11 @@ impl AndroidWindow {
         self.state.lock().appearance
     }
 
-    /// Update the active (foreground/background) status of the window.
+    /// Tell GPUI whether the window is active: on screen and holding window focus.
     ///
-    /// Called by `on_window_focus_changed` in `jni.rs`.
+    /// An inactive window is still drawn, as long as it is visible (see
+    /// `set_visible`): it has lost focus to the notification shade, a dialog or
+    /// the other half of a split screen, and its content keeps changing.
     pub fn set_active(&self, active: bool) {
         use std::sync::atomic::Ordering;
         let prev = self.active.swap(active, Ordering::Relaxed);
@@ -955,11 +964,9 @@ impl AndroidWindow {
             // closure that acquires its own Mutex (and may call back into
             // GPUI), so calling it under the state lock deadlocks.
             let mut taken_cb: Option<Box<dyn FnMut(bool) + Send>> = None;
-            let mut visibility_cb: Option<Box<dyn FnMut(bool) + Send>> = None;
             if let Some(mut state) = self.state.try_lock() {
                 state.is_active = active;
                 taken_cb = state.active_status_callback.take();
-                visibility_cb = state.visibility_callback.take();
             } else {
                 log::info!(
                     "AndroidWindow::set_active({}) — lock busy, skipping",
@@ -974,19 +981,44 @@ impl AndroidWindow {
                     state.active_status_callback = Some(cb);
                 }
             }
-            if let Some(mut cb) = visibility_cb {
-                cb(active);
+        }
+        if active {
+            // GPUI repaints on activation (carets, focus rings).
+            super::frame_source::resume();
+        }
+    }
+
+    /// Open or close the render gate: whether the window is on screen at all.
+    ///
+    /// Closed while the Activity is stopped or has no surface. Losing window
+    /// focus does not close it.
+    pub fn set_visible(&self, visible: bool) {
+        use std::sync::atomic::Ordering;
+        let prev = self.visible.swap(visible, Ordering::Relaxed);
+        if prev != visible {
+            log::info!("AndroidWindow::set_visible({visible})");
+            // As in `set_active`: fire the callback outside the state lock.
+            let cb = self
+                .state
+                .try_lock()
+                .and_then(|mut state| state.visibility_callback.take());
+            if let Some(mut cb) = cb {
+                cb(visible);
                 if let Some(mut state) = self.state.try_lock() {
                     state.visibility_callback = Some(cb);
                 }
             }
-            log::info!("AndroidWindow::set_active({}) — done", active);
         }
-        if active {
+        if visible {
             // A vsync callback posted before the app left the foreground may
             // never fire; post afresh so demand raised meanwhile is served.
             super::frame_source::resume();
         }
+    }
+
+    /// Whether the window is on screen, and so drawn.
+    pub fn is_visible(&self) -> bool {
+        self.visible.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     // ── transparency ──────────────────────────────────────────────────────────
@@ -1153,6 +1185,11 @@ impl AndroidWindow {
 
     // ── state queries ─────────────────────────────────────────────────────────
 
+    /// Whether the window holds a native window: a surface to draw on.
+    pub fn has_native_window(&self) -> bool {
+        self.state.lock().native_window.is_some()
+    }
+
     /// Whether the window currently has an active wgpu surface.
     pub fn has_surface(&self) -> bool {
         self.state.lock().renderer.is_some()
@@ -1173,7 +1210,7 @@ impl AndroidWindow {
         state.renderer.as_ref().map(|r| r.gpu_specs())?
     }
 
-    /// Whether the window is currently active / visible.
+    /// Whether the window is active: visible and holding window focus.
     pub fn is_active(&self) -> bool {
         self.active.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1470,7 +1507,7 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn visibility(&self) -> WindowVisibility {
-        if self.window.is_active() {
+        if self.window.is_visible() {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -1589,8 +1626,8 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        // Touch-based — always "hovered" when active.
-        self.window.is_active()
+        // Touch-based — always "hovered" while on screen.
+        self.window.is_visible()
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
