@@ -556,6 +556,15 @@ pub fn query_night_mode_via_jni() -> bool {
     is_dark
 }
 
+/// The system's light or dark appearance, for a window.
+pub(super) fn system_appearance() -> super::window::WindowAppearance {
+    if query_night_mode_via_jni() {
+        super::window::WindowAppearance::Dark
+    } else {
+        super::window::WindowAppearance::Light
+    }
+}
+
 // ── input event processing ────────────────────────────────────────────────────
 
 /// Process input events from the `AndroidApp` and dispatch them to the window.
@@ -929,6 +938,9 @@ pub fn run_event_loop(app: &AndroidApp) {
                                     scale_factor
                                 );
 
+                                // Before GPUI opens its window on this one, so
+                                // that it starts from the real values.
+                                win.set_appearance(system_appearance());
                                 win.set_active(WINDOW_FOCUSED.load(Ordering::Relaxed));
                                 refresh_safe_area(app, &win);
                             }
@@ -972,12 +984,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                     if let Some(scale_factor) = scale_factor {
                         win.set_scale_factor(scale_factor);
                     }
-                    let is_dark = query_night_mode_via_jni();
-                    win.set_appearance(if is_dark {
-                        crate::android::window::WindowAppearance::Dark
-                    } else {
-                        crate::android::window::WindowAppearance::Light
-                    });
+                    win.set_appearance(system_appearance());
                 }
             }
         }

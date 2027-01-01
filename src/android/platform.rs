@@ -1335,7 +1335,18 @@ impl Platform for AndroidPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        WindowAppearance::Dark
+        // The primary window tracks the system setting; before it exists, ask
+        // the system.
+        let appearance = match self.primary_window() {
+            Some(window) => window.appearance(),
+            None => super::jni::system_appearance(),
+        };
+        match appearance {
+            super::window::WindowAppearance::Dark => WindowAppearance::Dark,
+            super::window::WindowAppearance::HighContrastDark => WindowAppearance::VibrantDark,
+            super::window::WindowAppearance::Light
+            | super::window::WindowAppearance::HighContrastLight => WindowAppearance::Light,
+        }
     }
 
     fn open_url(&self, url: &str) {
