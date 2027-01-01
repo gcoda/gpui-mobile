@@ -1081,7 +1081,7 @@ impl AndroidWindow {
         if !(scale_factor.is_finite() && scale_factor > 0.0) {
             return;
         }
-        let safe_area = {
+        let (safe_area, ime_bottom) = {
             let mut state = self.state.lock();
             if (state.scale_factor - scale_factor).abs() < f32::EPSILON {
                 return;
@@ -1092,8 +1092,12 @@ impl AndroidWindow {
                 scale_factor
             );
             state.scale_factor = scale_factor;
-            state.safe_area_insets.to_logical(scale_factor)
+            (
+                state.safe_area_insets.to_logical(scale_factor),
+                state.ime_insets.bottom / scale_factor,
+            )
         };
+        crate::set_keyboard_height(ime_bottom);
         self.force_render_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.notify_resize();
@@ -1195,6 +1199,9 @@ impl AndroidWindow {
                 return;
             }
             state.ime_insets = insets;
+            // The same number iOS publishes: the keyboard's height in logical
+            // pixels, zero while it is hidden.
+            crate::set_keyboard_height(insets.bottom / state.scale_factor);
             state.safe_area_insets.to_logical(state.scale_factor)
         };
         log::info!("ime_insets updated: bottom={bottom} (physical px)");
