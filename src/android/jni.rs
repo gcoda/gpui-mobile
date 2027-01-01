@@ -911,6 +911,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                             }
                         }
 
+                        existing.set_scale_factor(scale_factor);
                         existing.set_active(WINDOW_FOCUSED.load(Ordering::Relaxed));
 
                         // Trigger GPUI resize so layout adapts to new dimensions.
@@ -961,7 +962,16 @@ pub fn run_event_loop(app: &AndroidApp) {
             }
             if let Some(platform) = platform() {
                 platform.notify_keyboard_layout_change();
+                // The Activity may handle `density` itself (`configChanges`), so
+                // a new Display size arrives here and not as a new Activity.
+                if let Some(native_window) = app.native_window() {
+                    platform.update_primary_display(&native_window, &app.asset_manager());
+                }
+                let scale_factor = platform.primary_display().map(|d| d.scale_factor());
                 if let Some(win) = platform.primary_window() {
+                    if let Some(scale_factor) = scale_factor {
+                        win.set_scale_factor(scale_factor);
+                    }
                     let is_dark = query_night_mode_via_jni();
                     win.set_appearance(if is_dark {
                         crate::android::window::WindowAppearance::Dark

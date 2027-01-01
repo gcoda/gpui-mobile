@@ -1071,6 +1071,36 @@ impl AndroidWindow {
         self.state.lock().scale_factor
     }
 
+    /// Apply a new display density (the user changed Display size, or the window
+    /// moved to another display).
+    ///
+    /// The surface keeps its physical size, so nothing reaches GPUI as a resize:
+    /// this fires the resize callback with the new scale, then the safe-area
+    /// callback, whose logical insets changed with it.
+    pub fn set_scale_factor(&self, scale_factor: f32) {
+        if !(scale_factor.is_finite() && scale_factor > 0.0) {
+            return;
+        }
+        let safe_area = {
+            let mut state = self.state.lock();
+            if (state.scale_factor - scale_factor).abs() < f32::EPSILON {
+                return;
+            }
+            log::info!(
+                "AndroidWindow scale: {:.3} → {:.3}",
+                state.scale_factor,
+                scale_factor
+            );
+            state.scale_factor = scale_factor;
+            state.safe_area_insets.to_logical(scale_factor)
+        };
+        self.force_render_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.notify_resize();
+        self.notify_insets_changed(safe_area);
+        super::frame_source::resume();
+    }
+
     /// Returns the current safe area insets in physical (device) pixels.
     pub fn safe_area_insets(&self) -> SafeAreaInsets {
         self.state.lock().safe_area_insets
