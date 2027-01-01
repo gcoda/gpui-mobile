@@ -4,6 +4,7 @@ import android.app.NativeActivity;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.TextWatcher;
@@ -125,7 +126,8 @@ public class GpuiInputActivity extends NativeActivity {
                 case 4: type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI; break;
                 case 5: type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL; break;
             }
-            input.setInputType(type);
+            final int inputType = type;
+            input.batch(() -> input.setInputType(inputType));
             input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
             input.requestFocus();
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
@@ -162,13 +164,52 @@ public class GpuiInputActivity extends NativeActivity {
         });
     }
 
+    /**
+     * Replaces the proxy's text with the focused GPUI field's: a field was focused, or the app
+     * changed its text. The new session makes Rust drop edits made to the old text.
+     */
+    public void gpuiSyncBuffer(long session, String text, int start, int end) {
+        runOnUiThread(() -> {
+            if (input == null) return;
+            input.syncBuffer(session, text, start, end);
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null && input.hasFocus()) imm.restartInput(input);
+        });
+    }
+
+    /**
+     * Moves the proxy's caret to the GPUI field's. {@code ackedSeq} is the last edit Rust had
+     * applied; if the keyboard has edited since, its caret is newer and stays.
+     */
+    public void gpuiSyncSelection(long session, long ackedSeq, int start, int end) {
+        runOnUiThread(() -> {
+            if (input == null || !input.syncSelection(session, ackedSeq, start, end)) return;
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.updateSelection(input, start, end, -1, -1);
+        });
+    }
+
+    /**
+     * Holds the focused GPUI field's text, so the keyboard can read the words around the caret
+     * (autocorrect, capitalization, moving the caret by dragging on the spacebar). After each
+     * batch of edits Rust gets the whole state and works out what changed.
+     */
     private final class InputProxy extends EditText {
         private long session;
         private int depth;
-        private boolean marked;
+        /** Counts the states sent to Rust in this session. */
+        private long seq;
+        /** The state Rust last got from, or gave to, this view. */
+        private String sentText = "";
+        private int sentStart;
+        private int sentEnd;
+        private int sentComposingStart = -1;
+        private int sentComposingEnd = -1;
 
         InputProxy() {
             super(GpuiInputActivity.this);
+            // GPUI's own accessibility tree has the field; this copy would be a duplicate.
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             addTextChangedListener(new TextWatcher() {
                 public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                 public void onTextChanged(CharSequence s, int start, int before, int count) {}
@@ -181,35 +222,95 @@ public class GpuiInputActivity extends NativeActivity {
         }
 
         @Override public boolean onKeyDown(int code, KeyEvent event) {
-            if (code == KeyEvent.KEYCODE_DEL && getText().length() == 0 && !marked) {
+            if (code == KeyEvent.KEYCODE_DEL && getText().length() == 0) {
                 nativeIme(session, 3, "", 1, 0);
                 return true;
             }
-            return super.onKeyDown(code, event);
+            // Also reports keys that only move the caret, which no TextWatcher sees.
+            depth++;
+            try { return super.onKeyDown(code, event); }
+            finally { endEdit(); }
         }
 
         void reset(long nextSession) {
+            syncBuffer(nextSession, "", 0, 0);
+        }
+
+        void syncBuffer(long nextSession, String text, int start, int end) {
             depth++;
-            getText().clear();
-            marked = false;
+            Editable editable = getText();
+            // The input type's filters (digits only, a length limit) are for typing. Dropping
+            // part of the field's text here would put every later offset out of step.
+            InputFilter[] filters = editable.getFilters();
+            editable.setFilters(new InputFilter[0]);
+            BaseInputConnection.removeComposingSpans(editable);
+            editable.replace(0, editable.length(), text);
+            editable.setFilters(filters);
+            int length = editable.length();
+            Selection.setSelection(editable, Math.min(start, length), Math.min(end, length));
             session = nextSession;
+            seq = 0;
+            rememberState();
             depth = 0;
         }
 
+        boolean syncSelection(long forSession, long ackedSeq, int start, int end) {
+            if (forSession != session || ackedSeq != seq) return false;
+            Editable editable = getText();
+            int length = editable.length();
+            if (start > length || end > length) return false;
+            depth++;
+            Selection.setSelection(editable, start, end);
+            sentStart = start;
+            sentEnd = end;
+            depth--;
+            return true;
+        }
+
+        /** Runs a change to the view itself (its input type) as one edit. */
+        void batch(Runnable change) {
+            depth++;
+            try { change.run(); }
+            finally { endEdit(); }
+        }
+
+        /** Records the current state as known to Rust; false if it already was. */
+        private boolean rememberState() {
+            Editable editable = getText();
+            String text = editable.toString();
+            int a = Math.max(0, Selection.getSelectionStart(editable));
+            int b = Math.max(0, Selection.getSelectionEnd(editable));
+            int start = Math.min(a, b);
+            int end = Math.max(a, b);
+            int composingStart = BaseInputConnection.getComposingSpanStart(editable);
+            int composingEnd = BaseInputConnection.getComposingSpanEnd(editable);
+            if (composingStart > composingEnd) {
+                int swap = composingStart;
+                composingStart = composingEnd;
+                composingEnd = swap;
+            }
+            if (composingStart < 0 || composingStart == composingEnd) {
+                composingStart = -1;
+                composingEnd = -1;
+            }
+            if (start == sentStart && end == sentEnd && composingStart == sentComposingStart
+                    && composingEnd == sentComposingEnd && text.equals(sentText)) {
+                return false;
+            }
+            sentText = text;
+            sentStart = start;
+            sentEnd = end;
+            sentComposingStart = composingStart;
+            sentComposingEnd = composingEnd;
+            return true;
+        }
+
         private void endEdit() {
-            if (--depth != 0) return;
-            Editable text = getText();
-            boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
-            if (composing || marked || text.length() > 0) {
-                nativeIme(session, composing ? 0 : 1, text.toString(),
-                        Math.max(0, Selection.getSelectionStart(text)),
-                        Math.max(0, Selection.getSelectionEnd(text)));
-                marked = composing;
-                if (!composing) {
-                    depth++;
-                    text.clear();
-                    depth--;
-                }
+            // A session change inside the edit resets the depth, and has sent its own state.
+            if (depth == 0 || --depth != 0) return;
+            if (rememberState()) {
+                nativeImeState(session, ++seq, sentText, sentStart, sentEnd,
+                        sentComposingStart, sentComposingEnd);
             }
         }
 
@@ -268,7 +369,7 @@ public class GpuiInputActivity extends NativeActivity {
                 }
                 @Override public boolean deleteSurroundingText(int before, int after) {
                     if (connectionSession != session) return false;
-                    if (getText().length() == 0 && !marked) {
+                    if (getText().length() == 0) {
                         nativeIme(session, 2, "", before, after);
                         return true;
                     }
@@ -278,7 +379,7 @@ public class GpuiInputActivity extends NativeActivity {
                 }
                 @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
                     if (connectionSession != session) return false;
-                    if (getText().length() == 0 && !marked) {
+                    if (getText().length() == 0) {
                         nativeIme(session, 3, "", before, after);
                         return true;
                     }
@@ -310,6 +411,9 @@ public class GpuiInputActivity extends NativeActivity {
             };
         }
     }
+
+    private static native void nativeImeState(long session, long seq, String text,
+            int selectionStart, int selectionEnd, int composingStart, int composingEnd);
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
 

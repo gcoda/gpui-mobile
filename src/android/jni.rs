@@ -2051,6 +2051,98 @@ pub(super) fn reset_keyboard_composition() {
     });
 }
 
+/// Set once the Activity turns out not to have `gpuiSyncBuffer`: a host with its own
+/// Activity class (see [`super::host`]) whose `EditText` is emptied after each commit.
+static MIRROR_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a keyboard is up whose Activity keeps the focused field's text in its `EditText`.
+pub(super) fn keyboard_mirrors_text() -> bool {
+    !MIRROR_UNSUPPORTED.load(Ordering::Relaxed)
+        && SHOWN_KEYBOARD.lock().expect("poisoned").is_some()
+}
+
+/// Replace the text in Java's `EditText` and restart the keyboard on it.
+pub(super) fn sync_keyboard_buffer(session: u64, text: &str, selection: std::ops::Range<usize>) {
+    let result = with_env(|env| {
+        let activity = activity(env)?;
+        let text = env.new_string(text).e()?;
+        let result = env.call_method(
+            &activity,
+            jni::jni_str!("gpuiSyncBuffer"),
+            jni::jni_sig!("(JLjava/lang/String;II)V"),
+            &[
+                JValue::Long(session as i64),
+                JValue::Object(&text),
+                JValue::Int(selection.start as i32),
+                JValue::Int(selection.end as i32),
+            ],
+        );
+        env.exception_clear();
+        result.map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("keyboard text mirroring is off: {error}");
+        MIRROR_UNSUPPORTED.store(true, Ordering::Relaxed);
+        reset_keyboard_composition();
+    }
+}
+
+/// Move the caret in Java's `EditText`, unless the keyboard has edited since `acked_seq`.
+pub(super) fn sync_keyboard_selection(
+    session: u64,
+    acked_seq: u64,
+    selection: std::ops::Range<usize>,
+) {
+    let _ = with_env(|env| {
+        let activity = activity(env)?;
+        let result = env.call_method(
+            &activity,
+            jni::jni_str!("gpuiSyncSelection"),
+            jni::jni_sig!("(JJII)V"),
+            &[
+                JValue::Long(session as i64),
+                JValue::Long(acked_seq as i64),
+                JValue::Int(selection.start as i32),
+                JValue::Int(selection.end as i32),
+            ],
+        );
+        env.exception_clear();
+        result.map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// Receive the `EditText`'s whole state after a batch of edits. The composing range is
+/// `-1, -1` when there is none.
+///
+/// # Safety
+/// Called by JNI with a valid Java string and JNI call frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeImeState(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    session: i64,
+    seq: i64,
+    text: *mut c_void,
+    selection_start: i32,
+    selection_end: i32,
+    composing_start: i32,
+    composing_end: i32,
+) {
+    let _ = with_env(|env| {
+        let text = unsafe { JObject::from_raw(env, text as jni::sys::jobject) };
+        let state = crate::ime_mirror::FieldState {
+            text: get_string(env, &text),
+            selection: selection_start.max(0) as usize..selection_end.max(0) as usize,
+            composing: (composing_start >= 0 && composing_end > composing_start)
+                .then_some(composing_start as usize..composing_end as usize),
+        };
+        super::text_input::enqueue_state(session as u64, seq as u64, state);
+        Ok(())
+    });
+}
+
 /// Receive Java InputConnection updates without touching GPUI on the UI thread.
 ///
 /// # Safety
